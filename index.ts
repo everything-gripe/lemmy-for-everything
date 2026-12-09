@@ -4,10 +4,17 @@
     Comment,
     CommentIds,
     Data,
+    DeleteOptions,
+    DeleteResult,
+    EditOptions,
+    EditResult,
     Everything,
     EverythingData,
     GetGroupOptions,
     GetGroupResult,
+    GetInboxOptions,
+    GetInboxResult,
+    GetMeResult,
     GetNestedCommentsOptions,
     GetNestedCommentsResult,
     GetPostOptions,
@@ -21,14 +28,28 @@
     Group,
     IService,
     Kind,
+    MarkReadOptions,
+    MarkReadResult,
     Post,
+    SaveOptions,
+    SaveResult,
     SearchOptions,
     SearchResult,
     SearchType,
     ServiceOptions,
+    SubmitCommentOptions,
+    SubmitCommentResult,
+    SubmitPostOptions,
+    SubmitPostResult,
+    SubscribeOptions,
+    SubscribeResult,
+    Success,
     Unimplemented,
     User,
-    UserDetail
+    UserDetail,
+    VoteDirection,
+    VoteOptions,
+    VoteResult,
 } from "everything-sdk";
 import {
     CommentSortType,
@@ -40,6 +61,7 @@ import {
     PersonView,
     Post as LemmyPost,
     PostView,
+    PrivateMessageView,
     SearchResponse,
     SearchType as LemmySearchType,
     SortType
@@ -49,6 +71,12 @@ const maxQuery = 50
 
 type SearchResponseTypes = LemmyCommunity | LemmyPerson | LemmyPost
 type SearchTypes = CommunitySearchType | UserSearchType | PostSearchType
+
+type ParsedThingId = {
+    kind: Kind.Post | Kind.Comment
+    numericId: string
+    instance?: string
+}
 
 
 interface InputInfo  {
@@ -181,9 +209,309 @@ export default class LemmyService implements IService {
     client?: LemmyHttp
     inputInfo?: InputInfo
 
-    init(options?: ServiceOptions): typeof this {
+    init(options?: ServiceOptions): IService {
         this.options = options
         return this
+    }
+
+    /** Authenticated calls against the logged-in user's home instance (JWT in `options.headers`). */
+    setAuthClient(instance?: string): this is { client: LemmyHttp; inputInfo: InputInfo } {
+        const instanceOrDefault = (instance || this.defaultInstance).toLowerCase()
+        this.client = new LemmyHttp(`https://${instanceOrDefault}`, { headers: this.options?.headers })
+        this.inputInfo = { primaryInput: '', inputAtInstance: undefined, instance, postId: '' }
+        return true
+    }
+
+    setClientForThing(parsed: ParsedThingId): this is { client: LemmyHttp; inputInfo: InputInfo } {
+        const instanceOrDefault = (parsed.instance || this.defaultInstance).toLowerCase()
+        this.client = new LemmyHttp(`https://${instanceOrDefault}`, { headers: this.options?.headers })
+        this.inputInfo = {
+            primaryInput: '',
+            inputAtInstance: undefined,
+            instance: parsed.instance,
+            postId: parsed.kind === Kind.Post ? parsed.numericId : '',
+        }
+        return true
+    }
+
+    async resolveCommunityId(group: string): Promise<number | undefined> {
+        if (!this.setClient(group)) return undefined
+        const communityResponse = await this.client!.getCommunity({
+            name: this.inputInfo!.inputAtInstance?.toLowerCase(),
+        })
+        return communityResponse.community_view.community.id
+    }
+
+    lemmyScore(direction: VoteDirection): number {
+        if (direction === 1) return 1
+        if (direction === -1) return -1
+        return 0
+    }
+
+    async vote({ id, direction }: VoteOptions): Promise<VoteResult> {
+        const parsed = parseThingId(id)
+        if (!this.setClientForThing(parsed)) return new Unimplemented()
+
+        const score = this.lemmyScore(direction)
+        if (parsed.kind === Kind.Comment) {
+            await this.client.likeComment({ comment_id: Number(parsed.numericId), score })
+        } else {
+            await this.client.likePost({ post_id: Number(parsed.numericId), score })
+        }
+
+        return { id: parsed.numericId, likes: direction }
+    }
+
+    async save({ id, save }: SaveOptions): Promise<SaveResult> {
+        const parsed = parseThingId(id)
+        if (!this.setClientForThing(parsed)) return new Unimplemented()
+
+        if (parsed.kind === Kind.Comment) {
+            await this.client.saveComment({ comment_id: Number(parsed.numericId), save })
+        } else {
+            await this.client.savePost({ post_id: Number(parsed.numericId), save })
+        }
+
+        return new Success()
+    }
+
+    async subscribe({ group, action }: SubscribeOptions): Promise<SubscribeResult> {
+        const communityId = await this.resolveCommunityId(group)
+        if (communityId === undefined) return new Unimplemented()
+
+        if (!this.setAuthClient(this.inputInfo?.instance)) return new Unimplemented()
+
+        const communityResponse = await this.client.followCommunity({
+            community_id: communityId,
+            follow: action === 'sub',
+        })
+
+        return this.buildGroup(communityResponse.community_view, group)
+    }
+
+    async submitPost({ group, title, text, url }: SubmitPostOptions): Promise<SubmitPostResult> {
+        const communityId = await this.resolveCommunityId(group)
+        if (communityId === undefined) return new Unimplemented()
+
+        if (!this.setAuthClient(this.inputInfo?.instance)) return new Unimplemented()
+
+        const postResponse = await this.client.createPost({
+            name: title,
+            community_id: communityId,
+            body: text,
+            url: text ? undefined : url,
+        })
+
+        this.inputInfo = {
+            ...this.inputInfo!,
+            instance: this.inputInfo!.instance,
+            postId: postResponse.post_view.post.id.toString(),
+        }
+
+        return this.buildPost(postResponse.post_view)
+    }
+
+    async submitComment({ parentId, text }: SubmitCommentOptions): Promise<SubmitCommentResult> {
+        const parsed = parseThingId(parentId)
+        if (!this.setClientForThing(parsed)) return new Unimplemented()
+
+        let postId: number
+        let parentCommentId: number | undefined
+
+        if (parsed.kind === Kind.Comment) {
+            parentCommentId = Number(parsed.numericId)
+            const commentResponse = await this.client.getComment({ id: parentCommentId })
+            postId = commentResponse.comment_view.post.id
+            this.inputInfo = { ...this.inputInfo!, postId: postId.toString() }
+        } else {
+            postId = Number(parsed.numericId)
+        }
+
+        const commentResponse = await this.client.createComment({
+            content: text,
+            post_id: postId,
+            parent_id: parentCommentId,
+        })
+
+        return this.buildComment(commentResponse.comment_view)
+    }
+
+    async edit({ id, text }: EditOptions): Promise<EditResult> {
+        const parsed = parseThingId(id)
+        if (!this.setClientForThing(parsed)) return new Unimplemented()
+
+        if (parsed.kind === Kind.Comment) {
+            const commentResponse = await this.client.editComment({
+                comment_id: Number(parsed.numericId),
+                content: text,
+            })
+            return this.buildComment(commentResponse.comment_view)
+        }
+
+        const postResponse = await this.client.editPost({
+            post_id: Number(parsed.numericId),
+            body: text,
+        })
+
+        return this.buildPost(postResponse.post_view)
+    }
+
+    async delete({ id }: DeleteOptions): Promise<DeleteResult> {
+        const parsed = parseThingId(id)
+        if (!this.setClientForThing(parsed)) return new Unimplemented()
+
+        if (parsed.kind === Kind.Comment) {
+            await this.client.deleteComment({ comment_id: Number(parsed.numericId), deleted: true })
+        } else {
+            await this.client.deletePost({ post_id: Number(parsed.numericId), deleted: true })
+        }
+
+        return new Success()
+    }
+
+    async getMe(): Promise<GetMeResult> {
+        if (!this.setAuthClient()) return new Unimplemented()
+
+        const site = await this.client.getSite()
+        const localUser = site.my_user?.local_user_view
+        if (!localUser) return new Unimplemented()
+
+        return this.buildUser({
+            person: localUser.person,
+            counts: localUser.counts,
+            is_admin: false,
+        })
+    }
+
+    async getInbox({ where, limit, page }: GetInboxOptions): Promise<GetInboxResult> {
+        if (!this.setAuthClient()) return new Unimplemented()
+
+        const filters = {
+            limit: Math.min(limit ?? maxQuery, maxQuery),
+            page: Number(page || 1),
+            unread_only: where === 'unread',
+        }
+
+        if (where === 'sent') {
+            const site = await this.client.getSite()
+            const creatorId = site.my_user?.local_user_view.person.id
+            if (creatorId === undefined) return new Unimplemented()
+
+            const pmResponse = await this.client.getPrivateMessages({
+                ...filters,
+                creator_id: creatorId,
+            })
+
+            const children = pmResponse.private_messages.map(pm => this.buildInboxPrivateMessage(pm))
+            children.sort((a, b) => b.data.created_utc - a.data.created_utc)
+
+            return Everything.list({
+                dist: children.length,
+                children,
+            })
+        }
+
+        const [repliesResponse, mentionsResponse, pmResponse] = await Promise.all([
+            this.client.getReplies(filters),
+            this.client.getPersonMentions(filters),
+            this.client.getPrivateMessages(filters),
+        ])
+
+        const children: Array<EverythingData<Post | Comment>> = []
+
+        for (const reply of repliesResponse.replies) {
+            this.inputInfo = {
+                ...this.inputInfo!,
+                instance: new URL(reply.community.actor_id).host,
+                postId: reply.post.id.toString(),
+            }
+            children.push(this.buildComment(reply as CommentView))
+        }
+
+        for (const mention of mentionsResponse.mentions) {
+            this.inputInfo = {
+                ...this.inputInfo!,
+                instance: new URL(mention.community.actor_id).host,
+                postId: mention.post.id.toString(),
+            }
+            children.push(this.buildComment(mention as CommentView))
+        }
+
+        for (const pm of pmResponse.private_messages) {
+            children.push(this.buildInboxPrivateMessage(pm))
+        }
+
+        children.sort((a, b) => b.data.created_utc - a.data.created_utc)
+
+        return Everything.list({
+            dist: children.length,
+            children: children.slice(0, filters.limit),
+        })
+    }
+
+    async markRead({ ids }: MarkReadOptions): Promise<MarkReadResult> {
+        if (!this.setAuthClient()) return new Unimplemented()
+
+        for (const id of ids) {
+            const parsed = parseThingId(id)
+            const numericId = Number(parsed.numericId)
+
+            try {
+                await this.client.markPrivateMessageAsRead({
+                    private_message_id: numericId,
+                    read: true,
+                })
+                continue
+            } catch {
+                // not a private message id
+            }
+
+            const replies = await this.client.getReplies({ limit: maxQuery, unread_only: true })
+            const reply = replies.replies.find(r => r.comment.id === numericId)
+            if (reply) {
+                await this.client.markCommentReplyAsRead({
+                    comment_reply_id: reply.comment_reply.id,
+                    read: true,
+                })
+                continue
+            }
+
+            const mentions = await this.client.getPersonMentions({ limit: maxQuery, unread_only: true })
+            const mention = mentions.mentions.find(m => m.comment.id === numericId)
+            if (mention) {
+                await this.client.markPersonMentionAsRead({
+                    person_mention_id: mention.person_mention.id,
+                    read: true,
+                })
+            }
+        }
+
+        return new Success()
+    }
+
+    buildInboxPrivateMessage = (pm: PrivateMessageView): EverythingData<Comment> => {
+        const createdUtc = Math.floor(new Date(pm.private_message.published).getTime() / 1000)
+        const author = this.inputAtNonDefaultInstance(pm.creator.name, new URL(pm.creator.actor_id).host)
+        const id = pm.private_message.id.toString()
+
+        return Everything.comment({
+            id,
+            name: `${Kind.Comment}_${id}`,
+            body: pm.private_message.content,
+            author,
+            author_fullname: `${Kind.User}_${pm.creator.id}`,
+            created_utc: createdUtc,
+            created: createdUtc,
+            score: 0,
+            ups: 0,
+            downs: 0,
+            depth: 0,
+            parent_id: `${Kind.Comment}_${id}`,
+            link_id: `${Kind.Post}_${id}`,
+            subreddit: 'messages',
+            subreddit_name_prefixed: 'r/messages',
+            permalink: `/message/inbox/${id}`,
+        }).buildHtmlFromMarkdown()
     }
 
     setClient(input = '', {ids, group, search}: {ids?: CommentIds, group?: string, search?: boolean} = {}): this is {client: LemmyHttp, inputInfo: InputInfo} {
@@ -698,6 +1026,20 @@ function capitalizeFirstLetter(str: string): string {
     return firstChar + restOfString
 }
 
+/** Parse Reddit-style fullnames (`t3_123`, `t1_456`) or bare ids with optional `@instance`. */
+function parseThingId(id: string): ParsedThingId {
+    if (id.startsWith(`${Kind.Post}_`)) {
+        const [numericId, instance] = splitEntity(id.slice(`${Kind.Post}_`.length))
+        return { kind: Kind.Post, numericId, instance }
+    }
+    if (id.startsWith(`${Kind.Comment}_`)) {
+        const [numericId, instance] = splitEntity(id.slice(`${Kind.Comment}_`.length))
+        return { kind: Kind.Comment, numericId, instance }
+    }
+    const [numericId, instance] = splitEntity(id)
+    return { kind: Kind.Post, numericId, instance }
+}
+
 /** Split Everything `host:entity` or Lemmy `name@host` into [entity, host?]. */
 function splitEntity(value: string): [string, string | undefined] {
     const at = value.indexOf('@')
@@ -716,9 +1058,16 @@ function splitEntity(value: string): [string, string | undefined] {
 //     if (path.matches)
 // }
 
-// export async function getMoreNestedComments({ids, limit, depth, sort, subreddit}) {
-//
-// }
+/**
+ * Reddit `/api/morechildren` equivalent. Lemmy returns full comment trees from `getComments`;
+ * this stub satisfies clients that call the route without loading extra children.
+ */
+export async function getMoreNestedComments(_options: GetNestedCommentsOptions): Promise<GetNestedCommentsResult> {
+    return [
+        Everything.list({ dist: 0, children: [] }),
+        Everything.list({ children: [] }),
+    ]
+}
 
 const sortTypes = ["Active", "Hot", "New", "Old", "TopDay", "TopWeek", "TopMonth", "TopYear", "TopAll", "MostComments", "NewComments", "TopHour", "TopSixHour", "TopTwelveHour", "TopThreeMonths", "TopSixMonths", "TopNineMonths"]
 
