@@ -14,7 +14,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "everything-sdk": "file:../everything-sdk",
+    "everything-sdk": "github:everything-gripe/everything-sdk#cursor/iservice-writes-4a8d",
     "lemmy-js-client": "0.19.9"
   },
   "devDependencies": {
