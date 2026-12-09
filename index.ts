@@ -54,7 +54,7 @@ type SearchTypes = CommunitySearchType | UserSearchType | PostSearchType
 interface InputInfo  {
     primaryInput: string,
     inputAtInstance: string | undefined,
-    instance: string,
+    instance: string | undefined,
     postId: string
 }
 
@@ -187,9 +187,10 @@ export default class LemmyService implements IService {
     }
 
     setClient(input = '', {ids, group, search}: {ids?: CommentIds, group?: string, search?: boolean} = {}): this is {client: LemmyHttp, inputInfo: InputInfo} {
-        const [primaryInput, inputInstance] = input.split('@')
-        const [postId, postInstance] = ids?.postId.split('@') || []
-        const [groupName, groupInstance] = group?.split('@') || []
+        // Everything public URLs use host:entity; Lemmy wire format uses name@host.
+        const [primaryInput, inputInstance] = splitEntity(input)
+        const [postId = '', postInstance] = ids?.postId ? splitEntity(ids.postId) : (['', undefined] as const)
+        const [, groupInstance] = group ? splitEntity(group) : (['', undefined] as const)
 
         const instance = (postId ? postInstance : groupInstance || inputInstance)
         const instanceOrDefault = instance || this.defaultInstance
@@ -362,9 +363,10 @@ export default class LemmyService implements IService {
     async getUser({username}: GetUserOptions): Promise<GetUserResult> {
         if(!this.setClient(username)) return new Unimplemented()
 
+        // Lemmy 0.19 rejects limit:0 on getPersonDetails ("unknown"); omit limit
+        // when we only need the person_view for /user/.../about.
         const personDetailsResponse = await this.client.getPersonDetails({
             username: this.inputInfo.inputAtInstance?.toLowerCase(),
-            limit: 0
         })
 
         return this.buildUser(personDetailsResponse.person_view);
@@ -429,7 +431,7 @@ export default class LemmyService implements IService {
 
 
     buildPost = async (postView: PostView): Promise<EverythingData<Post>> => {
-        const id= this.inputAtNonDefaultInstance(postView.post.id.toString(), this.inputInfo!.instance)
+        const id= this.inputAtNonDefaultInstance(postView.post.id.toString(), this.inputInfo!.instance || '')
         const title = postView.post.name;
         const postSubreddit = this.inputAtNonDefaultInstance(postView.community.name, new URL(postView.community.actor_id).host)
         const subredditNamePrefixed = `r/${postSubreddit}`
@@ -477,7 +479,7 @@ export default class LemmyService implements IService {
     buildComment = (commentView: CommentView): EverythingData<Comment> => {
         const id = commentView.comment.id.toString()
         const parentId = getParentId(commentView)
-        const postId = this.inputAtNonDefaultInstance(commentView.post.id.toString(), this.inputInfo!.instance)
+        const postId = this.inputAtNonDefaultInstance(commentView.post.id.toString(), this.inputInfo!.instance || '')
         const postSubreddit = this.inputAtNonDefaultInstance(commentView.community.name, new URL(commentView.community.actor_id).host)
         const subredditNamePrefixed = `r/${postSubreddit}`
         const author = this.inputAtNonDefaultInstance(commentView.creator.name, new URL(commentView.creator.actor_id).host)
@@ -694,6 +696,20 @@ function capitalizeFirstLetter(str: string): string {
     const restOfString = str.slice(1)
 
     return firstChar + restOfString
+}
+
+/** Split Everything `host:entity` or Lemmy `name@host` into [entity, host?]. */
+function splitEntity(value: string): [string, string | undefined] {
+    const at = value.indexOf('@')
+    if (at !== -1) {
+        return [value.slice(0, at), value.slice(at + 1) || undefined]
+    }
+    // host:entity — host contains dots; entity is the last colon segment
+    const colon = value.lastIndexOf(':')
+    if (colon !== -1 && value.includes('.', 0) && colon > value.indexOf('.')) {
+        return [value.slice(colon + 1), value.slice(0, colon) || undefined]
+    }
+    return [value, undefined]
 }
 
 // export function buildHtmlRedirect(path) {
