@@ -411,8 +411,8 @@ export default class LemmyService implements IService {
                         details.sort((left, right) => right.data.score - left.data.score)
                         break
                     case 'Hot':
-                        // @ts-ignore
-                        details.sort((left, right) => right.data.hot_rank - left.data.hot_rank)
+                        // Lemmy 0.19 removed aggregate hot_rank; score is the closest local stand-in.
+                        details.sort((left, right) => right.data.score - left.data.score)
                         break
                 }
 
@@ -448,8 +448,6 @@ export default class LemmyService implements IService {
         const selftext = postView.post.body
         const isSelf = !!selftext
 
-        const hotRank = postView.counts.hot_rank
-
         return await Everything.post({
             id: id,
             title: title || '',
@@ -471,9 +469,6 @@ export default class LemmyService implements IService {
             pinned: pinned,
             stickied: pinned,
             domain: domain,
-            //For sorting after the fact
-            // @ts-ignore
-            hot_rank: hotRank
         })
             .buildHtmlFromMarkdown()
             .buildMetadata(this.options)
@@ -498,7 +493,6 @@ export default class LemmyService implements IService {
         const depth = commentView.comment.path.split('.').length - 2
         const permalink = `/r/${postSubreddit}/comments/${postId}/_/${id}/`
         const distinguished = commentView.comment.distinguished
-        const hotRank = commentView.counts.hot_rank
 
         return Everything.comment({
             id: id,
@@ -519,9 +513,6 @@ export default class LemmyService implements IService {
             depth: depth,
             permalink: permalink,
             stickied: distinguished,
-            //For sorting after the fact
-            // @ts-ignore
-            hot_rank: hotRank
         })
             .buildHtmlFromMarkdown()
     };
@@ -562,9 +553,10 @@ export default class LemmyService implements IService {
             icon_img: personView.person.avatar,
             name: displayName,
             id: personView.person.id.toString(),
-            total_karma: personView.counts.post_score + personView.counts.comment_score,
-            link_karma: personView.counts.post_score,
-            comment_karma: personView.counts.comment_score,
+            // Lemmy 0.19 PersonAggregates no longer expose post/comment scores.
+            total_karma: 0,
+            link_karma: 0,
+            comment_karma: 0,
             created_utc: createdUtc,
             created: createdUtc,
             subreddit: {
